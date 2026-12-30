@@ -186,3 +186,8 @@ References: [workflow event/default branch rules](https://docs.github.com/en/act
 [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions),
 [artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts),
 [release asset digests](https://docs.github.com/en/rest/releases/assets).
+
+For a separate-DLL self-contained managed build that you can perform privately
+from the source archive, see [Private Windows managed evaluation](LOCAL-WINDOWS.md).
+That helper emits a dependency content/source inventory and a local build
+manifest; it does not modify the binary Release protocol or clear its gate.
