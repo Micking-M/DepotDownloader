@@ -1,0 +1,81 @@
+# Added by Maintenance Contributors on 2026-12-30. See LICENSE.
+name: DepotDownloader candidate
+
+on:
+  schedule:
+    - cron: '37 6 * * 2'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: depotdownloader-candidate
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.event.repository.fork && github.event.repository.visibility == 'public' &&
+      github.repository != 'SteamRE/DepotDownloader' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      upstream: ${{ steps.select.outputs.upstream }}
+      series: ${{ steps.select.outputs.series }}
+      sdk: ${{ steps.select.outputs.sdk }}
+      build: ${{ steps.select.outputs.build }}
+      may_upload: ${{ steps.select.outputs.may_upload }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test maintenance invariants offline
+        run: python -m unittest discover -s maintenance -p 'test_*.py'
+      - id: select
+        name: Compare exact upstream and reviewed series
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python maintenance/candidate.py select
+
+  build:
+    name: Build ${{ needs.check.outputs.upstream }}
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ needs.check.outputs.sdk }}
+          cache: false
+      - id: build
+        name: Replay, test and build the exact Windows executable
+        env:
+          UPSTREAM_COMMIT: ${{ needs.check.outputs.upstream }}
+          PATCH_SERIES_SHA256: ${{ needs.check.outputs.series }}
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+          DOTNET_NOLOGO: '1'
+          DOTNET_CLI_HOME: ${{ runner.temp }}/depot-dotnet
+          NUGET_PACKAGES: ${{ runner.temp }}/depot-packages
+        run: python maintenance/candidate.py build
+      - name: Retain reviewed candidate for one day
+        if: needs.check.outputs.may_upload == 'true' && steps.build.outputs.upload == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: depotdownloader-candidate
+          path: ${{ runner.temp }}/depot-assets/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: false
