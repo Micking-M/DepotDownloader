@@ -1,6 +1,8 @@
 DepotDownloader
 ===============
 
+> Modified by Workshop Batch Contributors on 2026-12-30. This variant adds isolated Workshop batch downloads.
+
 Steam depot downloader utilizing the SteamKit2 library. Supports .NET 8.0
 
 This program must be run from a console, it has no GUI.
@@ -51,6 +53,37 @@ not use specify the `-password` parameter.
 ```
 
 For example: `./DepotDownloader -app 730 -pubfile 1885082371`
+
+### Downloading separate Workshop items in one Steam session
+
+```console
+./DepotDownloader -app <app-id> -pubfile-list items.txt -dir downloads -username <user>
+```
+
+Use one local UTF-8 text file, with one decimal PublishedFileId per line. Blank lines are ignored. Duplicate IDs, zero, the invalid-ID sentinel, more than 10,000 entries and lists over 256 KiB are rejected before login. A Workshop **collection ID is not expanded** in this mode; use the existing single `-pubfile` mode for collections, or list the individual items you intend to download. A `-filelist` filters filenames inside a depot and is not a Workshop queue.
+
+Run `DepotDownloader --capabilities` to discover the versioned Workshop batch interface offline; this probe does not read account settings.
+
+The entire list uses one account session and one app. Use either `-username <user>` (interactive password prompt) or `-qr`. With a username, `-password <value>` and `-no-mobile` are supported; prefer the prompt over putting a password on the command line. Other supported options: `-remember-password`, `-loginid <uint32>`, `-max-downloads <1..32>` (parallel **chunks**, not parallel items). Without `-remember-password`, batch mode uses memory-only account settings. Other download modes and flags cannot be combined with this mode. Steam Guard is unchanged. The normal client may recover an interrupted connection; a new login is not started for each item.
+
+Use an output root you control; do not let other processes alter it or its ancestors while the command runs. Linked/reparse-point roots and Windows network/device roots are rejected. Each item downloads into a fresh, private-to-the-run staging directory under the root, then moves to `downloads/<PublishedFileId>/` only after completion. A pre-existing item directory or file is **never overwritten**, including on a second run. Choose a fresh root for another version. A hard process termination may leave a `.workshop-*.partial` directory; inspect it before removing it. The filesystem must support same-parent directory renames.
+
+The account's Steam license/package or free-to-download status is checked before resolving items, and each Steam item result and consumer app must match. Depot transfers retain Steam's depot-key, manifest and CDN checks and are checked against the manifest's file sizes and hashes before publication. No license is acquired automatically. Direct web-file items require an HTTPS Steam user-content URL returned by Steam, no redirects, and an exact byte-count match; unsupported hosts, links, nonportable paths and incompatible metadata fail closed. For direct web-file items, Steam supplies a size, not an independently verified file digest.
+
+Standard output is **NDJSON**: one terminal result for each listed ID in input order. IDs are strings to preserve 64-bit precision. Progress and sign-in prompts go to standard error. For example:
+
+```jsonl
+{"publishedFileId":"101","status":"downloaded","reason":"ok"}
+{"publishedFileId":"102","status":"failed","reason":"target_exists"}
+```
+
+Statuses are `downloaded`, `failed`, `not_started` (session or batch stopped), and `cancelled`. An item's failure does not undo earlier successes. A denied or missing item is never reported as downloaded. An explicit rate-limit response stops the batch; no account rotation or retry to evade limits is performed. A two-hour per-item timeout ends the batch rather than starting a new item with uncertain state. Ctrl+C requests cooperative cancellation; already completed outputs remain. Pending Steam callbacks may delay shutdown. A second Ctrl+C or a hard kill can prevent final records or cleanup. Exit status: **0** all completed, **1** one or more failures, **2** invalid input, **130** cooperative cancellation.
+
+#### Offline verification and provenance
+
+Run `dotnet run --project tests/WorkshopBatch.Tests -c Release` using the SDK pinned by `global.json`. The suite uses a synthetic session and in-memory HTTP responses. It does not sign into Steam, contact a content server, or establish live-account compatibility.
+
+The batched PublishedFile.GetDetails request adapts [js6pak's multiple-pubfile change](https://github.com/SteamRE/DepotDownloader/commit/22fea825628fa9e1c9a7aa36d26abcddb4a963c0) from [upstream PR #234](https://github.com/SteamRE/DepotDownloader/pull/234), for [issue #221](https://github.com/SteamRE/DepotDownloader/issues/221), under this repository's [LICENSE](LICENSE). It retains the authenticated lookup and credits its original author; it does not combine all files into one destination or adopt the PR's command-line dependency migration. The existing [collection implementation](https://github.com/SteamRE/DepotDownloader/pull/664) remains separate.
 
 ### Downloading a workshop item using ugc id
 ```powershell
