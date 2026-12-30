@@ -1,17 +1,20 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using SteamKit2.Authentication;
 
 namespace DepotDownloader
 {
     // This is practically copied from https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/Authentication/UserConsoleAuthenticator.cs
-    internal class ConsoleAuthenticator : IAuthenticator
+    internal class ConsoleAuthenticator(CancellationToken token = default) : IAuthenticator
     {
         /// <inheritdoc />
-        public Task<string> GetDeviceCodeAsync(bool previousCodeWasIncorrect)
+        public async Task<string> GetDeviceCodeAsync(bool previousCodeWasIncorrect)
         {
             if (previousCodeWasIncorrect)
             {
@@ -23,7 +26,7 @@ namespace DepotDownloader
             do
             {
                 Console.Error.Write("STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: ");
-                code = Console.ReadLine()?.Trim();
+                code = (await Util.ReadLoginLine(token))?.Trim();
 
                 if (code == null)
                 {
@@ -32,11 +35,11 @@ namespace DepotDownloader
             }
             while (string.IsNullOrEmpty(code));
 
-            return Task.FromResult(code!);
+            return code!;
         }
 
         /// <inheritdoc />
-        public Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
+        public async Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
         {
             if (previousCodeWasIncorrect)
             {
@@ -48,7 +51,7 @@ namespace DepotDownloader
             do
             {
                 Console.Error.Write($"STEAM GUARD! Please enter the auth code sent to the email at {email}: ");
-                code = Console.ReadLine()?.Trim();
+                code = (await Util.ReadLoginLine(token))?.Trim();
 
                 if (code == null)
                 {
@@ -57,7 +60,7 @@ namespace DepotDownloader
             }
             while (string.IsNullOrEmpty(code));
 
-            return Task.FromResult(code!);
+            return code!;
         }
 
         /// <inheritdoc />

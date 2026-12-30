@@ -1,6 +1,8 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -9,6 +11,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using SteamKit2;
 using SteamKit2.CDN;
@@ -32,6 +35,17 @@ namespace DepotDownloader
                 }
 
                 return 0;
+            }
+
+            if (args.Length == 1 && args[0] == "--capabilities")
+            {
+                Console.WriteLine("""{"schemaVersion":1,"workshopBatch":{"version":1,"option":"-pubfile-list","input":"id-per-line","results":"ndjson"}}""");
+                return 0;
+            }
+
+            if (args.Contains("-pubfile-list", StringComparer.OrdinalIgnoreCase))
+            {
+                return await RunWorkshopBatch(args, static plan => new SteamWorkshopBatchSession(plan));
             }
 
             Ansi.Init();
@@ -344,7 +358,36 @@ namespace DepotDownloader
             return 0;
         }
 
-        static bool InitializeSteam(string username, string password)
+        internal static async Task<int> RunWorkshopBatch(string[] args, Func<WorkshopBatch, IWorkshopBatchSession> makeSession)
+        {
+            WorkshopBatch plan;
+            try { plan = WorkshopBatch.Read(args); }
+            catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException or InvalidDataException)
+            {
+                Console.Error.WriteLine(ex is InvalidDataException ? ex.Message : "Unable to read Workshop list or output path.");
+                return 2;
+            }
+            var results = Console.Out;
+            using var stop = new CancellationTokenSource();
+            void Interrupt(object sender, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = !stop.IsCancellationRequested;
+                if (e.Cancel) stop.Cancel();
+            }
+            Console.CancelKeyPress += Interrupt;
+            try
+            {
+                Console.SetOut(Console.Error); // Keep legacy progress and interactive authentication off the NDJSON stream.
+                return await plan.Run(makeSession(plan), results, stop.Token);
+            }
+            finally
+            {
+                Console.SetOut(results);
+                Console.CancelKeyPress -= Interrupt;
+            }
+        }
+
+        internal static bool InitializeSteam(string username, string password, CancellationToken token = default)
         {
             if (!ContentDownloader.Config.UseQrCode)
             {
@@ -360,15 +403,16 @@ namespace DepotDownloader
                         Console.Write("Enter account password for \"{0}\": ", username);
                         if (Console.IsInputRedirected)
                         {
-                            password = Console.ReadLine();
+                            password = Util.ReadLoginLine(token).GetAwaiter().GetResult();
                         }
                         else
                         {
                             // Avoid console echoing of password
-                            password = Util.ReadPassword();
+                            password = Util.ReadPassword(token);
                         }
 
                         Console.WriteLine();
+                        if (password == null && token.CanBeCanceled) throw new BatchError("authentication_failed", true);
                     } while (string.Empty == password);
                 }
                 else if (username == null)
@@ -392,7 +436,8 @@ namespace DepotDownloader
                 }
             }
 
-            return ContentDownloader.InitializeSteam3(username, password);
+            token.ThrowIfCancellationRequested();
+            return ContentDownloader.InitializeSteam3(username, password, token);
         }
 
         static int IndexOfParam(string[] args, string param)
@@ -482,6 +527,8 @@ namespace DepotDownloader
             Console.WriteLine();
             Console.WriteLine("Usage: downloading a workshop item using pubfile id");
             Console.WriteLine("       depotdownloader -app <id> -pubfile <id> [-username <username> [-password <password>]]");
+            Console.WriteLine("Usage: downloading separate Workshop items in one session (NDJSON results):");
+            Console.WriteLine("       depotdownloader -app <id> -pubfile-list <ids.txt> -dir <root> (-username <user> | -qr)");
             Console.WriteLine("Usage: downloading a workshop item using ugc id");
             Console.WriteLine("       depotdownloader -app <id> -ugc <id> [-username <username> [-password <password>]]");
             Console.WriteLine();
@@ -521,6 +568,7 @@ namespace DepotDownloader
             Console.WriteLine("  -use-lancache            - forces downloads over the local network via a Lancache instance.");
             Console.WriteLine();
             Console.WriteLine("  -debug                   - enable verbose debug logging.");
+            Console.WriteLine("  --capabilities           - print machine-readable CLI capabilities without signing in.");
             Console.WriteLine("  -V or --version          - print version and runtime.");
         }
 

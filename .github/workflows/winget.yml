@@ -1,3 +1,4 @@
+# Modified by Maintenance Contributors on 2026-12-30: run inherited jobs only in the upstream repository.
 name: WinGet submission on release
 
 on:
@@ -7,6 +8,7 @@ on:
 
 jobs:
   winget:
+    if: github.repository == 'SteamRE/DepotDownloader'
     name: Publish winget package
     runs-on: windows-latest
     steps:

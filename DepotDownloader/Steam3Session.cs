@@ -1,6 +1,8 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -57,8 +59,11 @@ namespace DepotDownloader
         // input
         readonly SteamUser.LogOnDetails logonDetails;
 
-        public Steam3Session(SteamUser.LogOnDetails details)
+        private readonly CancellationToken sessionToken;
+
+        public Steam3Session(SteamUser.LogOnDetails details, CancellationToken sessionToken = default)
         {
+            this.sessionToken = sessionToken;
             this.logonDetails = details;
             this.authenticatedUser = details.Username != null || ContentDownloader.Config.UseQrCode;
 
@@ -113,14 +118,12 @@ namespace DepotDownloader
             return bAborted;
         }
 
-        public bool WaitForCredentials()
+        public bool WaitForCredentials(CancellationToken token = default)
         {
-            if (IsLoggedOn || bAborted)
-                return IsLoggedOn;
-
-            WaitUntilCallback(() => { }, () => IsLoggedOn);
-
-            return IsLoggedOn;
+            bool Ready() => IsLoggedOn && (!token.CanBeCanceled || Licenses != null);
+            WaitUntilCallback(() => { }, () => token.IsCancellationRequested || Ready());
+            token.ThrowIfCancellationRequested();
+            return Ready() && !bAborted;
         }
 
         public async Task TickCallbacks()
@@ -248,6 +251,7 @@ namespace DepotDownloader
 
             if (depotKey.Result != EResult.OK)
             {
+                if (sessionToken.CanBeCanceled && depotKey.Result == EResult.RateLimitExceeded) throw new BatchError("rate_limited", true);
                 return;
             }
 
@@ -273,7 +277,10 @@ namespace DepotDownloader
             }
             else
             {
-                Console.WriteLine($"Got manifest request code for depot {depotId} from app {appId}, manifest {manifestId}, result: {requestCode}");
+                if (sessionToken.CanBeCanceled)
+                    Console.WriteLine($"Received manifest authorization for depot {depotId}.");
+                else
+                    Console.WriteLine($"Got manifest request code for depot {depotId} from app {appId}, manifest {manifestId}, result: {requestCode}");
             }
 
             return requestCode;
@@ -282,7 +289,7 @@ namespace DepotDownloader
         public async Task RequestCDNAuthToken(uint appid, uint depotid, Server server)
         {
             var cdnKey = (depotid, server.Host);
-            var completion = new TaskCompletionSource<SteamContent.CDNAuthToken>();
+            var completion = new TaskCompletionSource<SteamContent.CDNAuthToken>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             if (bAborted || !CDNAuthTokens.TryAdd(cdnKey, completion))
             {
@@ -291,16 +298,18 @@ namespace DepotDownloader
 
             DebugLog.WriteLine(nameof(Steam3Session), $"Requesting CDN auth token for {server.Host}");
 
-            var cdnAuth = await steamContent.GetCDNAuthToken(appid, depotid, server.Host);
-
-            Console.WriteLine($"Got CDN auth token for {server.Host} result: {cdnAuth.Result} (expires {cdnAuth.Expiration})");
-
-            if (cdnAuth.Result != EResult.OK)
+            try
             {
-                return;
+                var cdnAuth = await steamContent.GetCDNAuthToken(appid, depotid, server.Host);
+                Console.WriteLine($"Got CDN auth token for {server.Host} result: {cdnAuth.Result} (expires {cdnAuth.Expiration})");
+                // A batch must not leave later workers waiting on an incomplete promise after a denial.
+                if (cdnAuth.Result == EResult.OK || sessionToken.CanBeCanceled) completion.TrySetResult(cdnAuth);
             }
-
-            completion.TrySetResult(cdnAuth);
+            catch
+            {
+                if (sessionToken.CanBeCanceled) completion.TrySetCanceled();
+                throw;
+            }
         }
 
         public async Task CheckAppBetaPassword(uint appid, string password)
@@ -333,21 +342,18 @@ namespace DepotDownloader
 
         public async Task<PublishedFileDetails> GetPublishedFileDetails(uint appId, PublishedFileID pubFile)
         {
-            var pubFileRequest = new CPublishedFile_GetDetails_Request
-            {
-                appid = appId,
-                includechildren = true,
-            };
-            pubFileRequest.publishedfileids.Add(pubFile);
+            return (await GetPublishedFileDetails(appId, [(ulong)pubFile], true)).FirstOrDefault();
+        }
 
-            var details = await steamPublishedFile.GetDetails(pubFileRequest);
-
-            if (details.Result == EResult.OK)
-            {
-                return details.Body.publishedfiledetails.FirstOrDefault();
-            }
-
-            throw new Exception($"EResult {(int)details.Result} ({details.Result}) while retrieving file details for pubfile {pubFile}.");
+        // Adapted from js6pak's GPLv2 multi-pubfile lookup, SteamRE/DepotDownloader#234.
+        public async Task<IReadOnlyList<PublishedFileDetails>> GetPublishedFileDetails(uint appId, ulong[] ids, bool includeChildren)
+        {
+            var request = new CPublishedFile_GetDetails_Request { appid = appId, includechildren = includeChildren };
+            request.publishedfileids.AddRange(ids);
+            var response = await steamPublishedFile.GetDetails(request);
+            if (response.Result == EResult.OK) return response.Body.publishedfiledetails;
+            if (!includeChildren && response.Result == EResult.RateLimitExceeded) throw new BatchError("rate_limited", true);
+            throw new ContentDownloaderException($"Published file lookup failed: {response.Result}.");
         }
 
 
@@ -365,6 +371,12 @@ namespace DepotDownloader
             }
 
             throw new Exception($"EResult {(int)callback.Result} ({callback.Result}) while retrieving UGC details for {ugcHandle}.");
+        }
+
+        private string ReadFallbackCode()
+        {
+            try { return Util.ReadLoginLine(sessionToken).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) when (sessionToken.IsCancellationRequested) { return null; }
         }
 
         private void ResetConnectionFlags()
@@ -406,7 +418,9 @@ namespace DepotDownloader
             Ansi.Progress(Ansi.ProgressState.Hidden);
 
             // flush callbacks until our disconnected event
-            while (!bDidDisconnect)
+            // A batch may also be cancelled while still connecting. Do not flush a nonexistent connection forever.
+            var deadline = Environment.TickCount64 + 5000;
+            while (!bDidDisconnect && (!sessionToken.CanBeCanceled || Environment.TickCount64 < deadline))
             {
                 callbacks.RunWaitAllCallbacks(TimeSpan.FromMilliseconds(100));
             }
@@ -453,7 +467,7 @@ namespace DepotDownloader
                                 Password = logonDetails.Password,
                                 IsPersistentSession = ContentDownloader.Config.RememberPassword,
                                 GuardData = guarddata,
-                                Authenticator = new ConsoleAuthenticator(),
+                                Authenticator = new ConsoleAuthenticator(sessionToken),
                             });
                         }
                         catch (TaskCanceledException)
@@ -510,7 +524,7 @@ namespace DepotDownloader
                 {
                     try
                     {
-                        var result = await authSession.PollingWaitForResultAsync();
+                        var result = await authSession.PollingWaitForResultAsync(sessionToken);
 
                         logonDetails.Username = result.AccountName;
                         logonDetails.Password = null;
@@ -520,7 +534,7 @@ namespace DepotDownloader
                         {
                             AccountSettingsStore.Instance.GuardData[result.AccountName] = result.NewGuardData;
 
-                            if (ContentDownloader.Config.UseQrCode)
+                            if (ContentDownloader.Config.UseQrCode && (!sessionToken.CanBeCanceled || ContentDownloader.Config.RememberPassword))
                             {
                                 Console.WriteLine($"Success! Next time you can login with -username {result.AccountName} -remember-password instead of -qr.");
                             }
@@ -617,7 +631,7 @@ namespace DepotDownloader
                     do
                     {
                         Console.Write("Please enter your 2 factor auth code from your authenticator app: ");
-                        logonDetails.TwoFactorCode = Console.ReadLine();
+                        logonDetails.TwoFactorCode = ReadFallbackCode();
                     } while (string.Empty == logonDetails.TwoFactorCode);
                 }
                 else if (isAccessToken)
@@ -635,10 +649,11 @@ namespace DepotDownloader
                     do
                     {
                         Console.Write("Please enter the authentication code sent to your email address: ");
-                        logonDetails.AuthCode = Console.ReadLine();
+                        logonDetails.AuthCode = ReadFallbackCode();
                     } while (string.Empty == logonDetails.AuthCode);
                 }
 
+                if (sessionToken.IsCancellationRequested) return;
                 Console.Write("Retrying Steam3 connection...");
                 Connect();
 

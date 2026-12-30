@@ -1,6 +1,8 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -14,10 +16,11 @@ namespace DepotDownloader
     // We don't know if the IPv6 stack is functional.
     class HttpClientFactory
     {
-        public static HttpClient CreateHttpClient()
+        public static HttpClient CreateHttpClient(bool allowRedirect = true)
         {
             var client = new HttpClient(new SocketsHttpHandler
             {
+                AllowAutoRedirect = allowRedirect,
                 ConnectCallback = IPv4ConnectAsync
             });
 

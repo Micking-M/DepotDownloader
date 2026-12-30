@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "baseCommit": "d4a47ed109ac9ecbaac6d225492254761f67bb76",
+  "acceptedUpstream": "d4a47ed109ac9ecbaac6d225492254761f67bb76",
+  "commits": [
+    "9ade1a36b18cb7c0eb4b57a24151a015d25781c1"
+  ],
+  "sdk": "10.0.405"
+}

@@ -1,6 +1,8 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -9,6 +11,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using SteamKit2;
 using SteamKit2.CDN;
@@ -48,13 +51,21 @@ namespace DepotDownloader
             return Environment.Is64BitOperatingSystem ? "64" : "32";
         }
 
-        public static string ReadPassword()
+        internal static Task<string> ReadLoginLine(CancellationToken token) =>
+            token.CanBeCanceled ? Task.Run(Console.ReadLine, token).WaitAsync(token) : Task.FromResult(Console.ReadLine());
+
+        public static string ReadPassword(CancellationToken token = default)
         {
             ConsoleKeyInfo keyInfo;
             var password = new StringBuilder();
 
             do
             {
+                if (token.CanBeCanceled)
+                {
+                    while (!Console.KeyAvailable && !token.WaitHandle.WaitOne(50)) { }
+                    token.ThrowIfCancellationRequested();
+                }
                 keyInfo = Console.ReadKey(true);
 
                 if (keyInfo.Key == ConsoleKey.Backspace)

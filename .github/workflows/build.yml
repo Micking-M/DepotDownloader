@@ -1,3 +1,4 @@
+# Modified by Maintenance Contributors on 2026-12-30: run inherited jobs only in the upstream repository.
 name: .NET Core CI
 
 on:
@@ -15,6 +16,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'SteamRE/DepotDownloader'
     name: .NET on ${{ matrix.runs-on }} (${{ matrix.configuration }})
     runs-on: ${{ matrix.runs-on }}
     strategy:
@@ -94,6 +96,7 @@ jobs:
           if-no-files-found: error
 
   linux-cross-compile:
+    if: github.repository == 'SteamRE/DepotDownloader'
     name: NativeAOT ${{ matrix.rid }}
     runs-on: ubuntu-latest
     strategy:
@@ -124,6 +127,7 @@ jobs:
           if-no-files-found: error
 
   linux-musl-static:
+    if: github.repository == 'SteamRE/DepotDownloader'
     name: NativeAOT ${{ matrix.rid }} (static)
     runs-on: ${{ matrix.runs-on }}
     strategy:
@@ -152,7 +156,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.repository == 'SteamRE/DepotDownloader' && startsWith(github.ref, 'refs/tags/')
     needs:
     - build
     - linux-cross-compile

@@ -1,6 +1,8 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -13,6 +15,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using SteamKit2;
 using SteamKit2.CDN;
+using SteamKit2.Internal;
 
 namespace DepotDownloader
 {
@@ -50,6 +53,8 @@ namespace DepotDownloader
             uint depotid, uint appId, ulong manifestId, string branch,
             string installDir, byte[] depotKey)
         {
+            public bool WorkshopBatch { get; set; }
+            public bool RateLimited { get; set; }
             public uint DepotId { get; } = depotid;
             public uint AppId { get; } = appId;
             public ulong ManifestId { get; } = manifestId;
@@ -307,7 +312,7 @@ namespace DepotDownloader
             return info["name"].AsString();
         }
 
-        public static bool InitializeSteam3(string username, string password)
+        public static bool InitializeSteam3(string username, string password, CancellationToken token = default)
         {
             string loginToken = null;
 
@@ -324,10 +329,10 @@ namespace DepotDownloader
                     ShouldRememberPassword = Config.RememberPassword,
                     AccessToken = loginToken,
                     LoginID = Config.LoginID ?? 0x534B32, // "SK2"
-                }
+                }, token
             );
 
-            if (!steam3.WaitForCredentials())
+            if (!steam3.WaitForCredentials(token))
             {
                 Console.WriteLine("Unable to get steam3 credentials.");
                 return false;
@@ -345,6 +350,36 @@ namespace DepotDownloader
 
             steam3.Disconnect();
         }
+        internal static bool IsSupportedWorkshopFile(EWorkshopFileType type) => SupportedWorkshopFileTypes.Contains(type);
+
+        internal static async Task<bool> HasWorkshopAppAccess(uint appId, CancellationToken token)
+        {
+            await steam3.RequestAppInfo(appId).WaitAsync(token);
+            return await AccountHasAccess(appId, appId).WaitAsync(token);
+        }
+
+        internal static Task<IReadOnlyList<PublishedFileDetails>> ResolveWorkshopItems(uint appId, ulong[] ids, CancellationToken token)
+        {
+            if (!steam3.steamClient.IsConnected || steam3.steamUser.SteamID == null)
+                throw new BatchError("session_unavailable", true);
+            return steam3.GetPublishedFileDetails(appId, ids, false).WaitAsync(token);
+        }
+
+
+        internal static async Task DownloadWorkshopManifest(uint appId, ulong manifestId, string stage, CancellationToken token)
+        {
+            // Batch operations are deliberately sequential. Each new stage gets its own install and manifest state.
+            var previous = Config.InstallDirectory;
+            try
+            {
+                Config.InstallDirectory = stage;
+                await DownloadAppAsync(appId, [(appId, manifestId)], DEFAULT_BRANCH, null, null, null, false, true, true, token);
+                token.ThrowIfCancellationRequested();
+                Directory.Delete(Path.Combine(stage, CONFIG_DIR), recursive: true);
+            }
+            finally { Config.InstallDirectory = previous; }
+        }
+
         private static async Task ProcessPublishedFileAsync(uint appId, ulong publishedFileId, List<ValueTuple<string, string>> fileUrls, List<ulong> contentFileIds)
         {
             var details = await steam3.GetPublishedFileDetails(appId, publishedFileId);
@@ -451,9 +486,11 @@ namespace DepotDownloader
             File.Move(fileStagingPath, fileFinalPath);
         }
 
-        public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch, string os, string arch, string language, bool lv, bool isUgc)
+        public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch, string os, string arch, string language, bool lv, bool isUgc, bool workshopBatch = false, CancellationToken token = default)
         {
             cdnPool = new CDNClientPool(steam3, appId);
+            using var cdn = cdnPool.CDNClient;
+            using var cancellation = token.Register(cdn.Dispose);
 
             // Load our configuration data containing the depots currently installed
             var configPath = Config.InstallDirectory;
@@ -463,13 +500,13 @@ namespace DepotDownloader
             }
 
             Directory.CreateDirectory(Path.Combine(configPath, CONFIG_DIR));
-            DepotConfigStore.LoadFromFile(Path.Combine(configPath, CONFIG_DIR, "depot.config"));
+            var store = DepotConfigStore.LoadFromFile(Path.Combine(configPath, CONFIG_DIR, "depot.config"));
 
-            await steam3?.RequestAppInfo(appId);
+            await steam3.RequestAppInfo(appId).WaitAsync(token);
 
-            if (!await AccountHasAccess(appId, appId))
+            if (!await AccountHasAccess(appId, appId).WaitAsync(token))
             {
-                if (steam3.steamUser.SteamID.AccountType != EAccountType.AnonUser && await steam3.RequestFreeAppLicense(appId))
+                if (!workshopBatch && steam3.steamUser.SteamID.AccountType != EAccountType.AnonUser && await steam3.RequestFreeAppLicense(appId))
                 {
                     Console.WriteLine("Obtained FreeOnDemand license for app {0}", appId);
 
@@ -579,18 +616,24 @@ namespace DepotDownloader
 
             foreach (var (depotId, manifestId) in depotManifestIds)
             {
-                var info = await GetDepotInfo(depotId, appId, manifestId, branch);
+                var info = await GetDepotInfo(depotId, appId, manifestId, branch, token);
                 if (info != null)
                 {
                     infos.Add(info);
                 }
             }
 
+            if (workshopBatch && infos.Count != 1) throw new BatchError("depot_unavailable");
             Console.WriteLine();
 
             try
             {
-                await DownloadSteam3Async(infos).ConfigureAwait(false);
+                foreach (var entry in infos) entry.WorkshopBatch = workshopBatch;
+                await DownloadSteam3Async(infos, store, token).ConfigureAwait(false);
+            }
+            catch (Exception) when (infos.Any(entry => entry.RateLimited))
+            {
+                throw new BatchError("rate_limited", true);
             }
             catch (OperationCanceledException)
             {
@@ -599,14 +642,14 @@ namespace DepotDownloader
             }
         }
 
-        static async Task<DepotDownloadInfo> GetDepotInfo(uint depotId, uint appId, ulong manifestId, string branch)
+        static async Task<DepotDownloadInfo> GetDepotInfo(uint depotId, uint appId, ulong manifestId, string branch, CancellationToken token)
         {
             if (steam3 != null && appId != INVALID_APP_ID)
             {
-                await steam3.RequestAppInfo(appId);
+                await steam3.RequestAppInfo(appId).WaitAsync(token);
             }
 
-            if (!await AccountHasAccess(appId, depotId))
+            if (!await AccountHasAccess(appId, depotId).WaitAsync(token))
             {
                 Console.WriteLine("Depot {0} is not available from this account.", depotId);
 
@@ -630,7 +673,8 @@ namespace DepotDownloader
                 }
             }
 
-            await steam3.RequestDepotKey(depotId, appId);
+            await steam3.RequestDepotKey(depotId, appId).WaitAsync(token);
+            token.ThrowIfCancellationRequested();
             if (!steam3.DepotKeys.TryGetValue(depotId, out var depotKey))
             {
                 Console.WriteLine("No valid depot key for {0}, unable to download.", depotId);
@@ -699,13 +743,13 @@ namespace DepotDownloader
             public ulong depotBytesUncompressed;
         }
 
-        private static async Task DownloadSteam3Async(List<DepotDownloadInfo> depots)
+        private static async Task DownloadSteam3Async(List<DepotDownloadInfo> depots, DepotConfigStore store, CancellationToken token)
         {
             Ansi.Progress(Ansi.ProgressState.Indeterminate);
 
-            await cdnPool.UpdateServerList();
+            await cdnPool.UpdateServerList().WaitAsync(token);
 
-            var cts = new CancellationTokenSource();
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
             var downloadCounter = new GlobalDownloadCounter();
             var depotsToDownload = new List<DepotFilesData>(depots.Count);
             var allFileNamesAllDepots = new HashSet<string>();
@@ -713,7 +757,7 @@ namespace DepotDownloader
             // First, fetch all the manifests for each depot (including previous manifests) and perform the initial setup
             foreach (var depot in depots)
             {
-                var depotFileData = await ProcessDepotManifestAndFiles(cts, depot, downloadCounter);
+                var depotFileData = await ProcessDepotManifestAndFiles(cts, depot, downloadCounter, store);
 
                 if (depotFileData != null)
                 {
@@ -741,7 +785,7 @@ namespace DepotDownloader
 
             foreach (var depotFileData in depotsToDownload)
             {
-                await DownloadSteam3AsyncDepotFiles(cts, downloadCounter, depotFileData, allFileNamesAllDepots);
+                await DownloadSteam3AsyncDepotFiles(cts, downloadCounter, depotFileData, allFileNamesAllDepots, store);
             }
 
             Ansi.Progress(Ansi.ProgressState.Hidden);
@@ -750,7 +794,7 @@ namespace DepotDownloader
                 downloadCounter.totalBytesCompressed, downloadCounter.totalBytesUncompressed, depots.Count);
         }
 
-        private static async Task<DepotFilesData> ProcessDepotManifestAndFiles(CancellationTokenSource cts, DepotDownloadInfo depot, GlobalDownloadCounter downloadCounter)
+        private static async Task<DepotFilesData> ProcessDepotManifestAndFiles(CancellationTokenSource cts, DepotDownloadInfo depot, GlobalDownloadCounter downloadCounter, DepotConfigStore store)
         {
             var depotCounter = new DepotDownloadCounter();
 
@@ -761,11 +805,11 @@ namespace DepotDownloader
             var configDir = Path.Combine(depot.InstallDir, CONFIG_DIR);
 
             var lastManifestId = INVALID_MANIFEST_ID;
-            DepotConfigStore.Instance.InstalledManifestIDs.TryGetValue(depot.DepotId, out lastManifestId);
+            store.InstalledManifestIDs.TryGetValue(depot.DepotId, out lastManifestId);
 
             // In case we have an early exit, this will force equiv of verifyall next run.
-            DepotConfigStore.Instance.InstalledManifestIDs[depot.DepotId] = INVALID_MANIFEST_ID;
-            DepotConfigStore.Save();
+            store.InstalledManifestIDs[depot.DepotId] = INVALID_MANIFEST_ID;
+            store.Save();
 
             if (lastManifestId != INVALID_MANIFEST_ID)
             {
@@ -807,7 +851,13 @@ namespace DepotDownloader
                             string cdnToken = null;
                             if (steam3.CDNAuthTokens.TryGetValue((depot.DepotId, connection.Host), out var authTokenCallbackPromise))
                             {
-                                var result = await authTokenCallbackPromise.Task;
+                                var result = await authTokenCallbackPromise.Task.WaitAsync(cts.Token);
+                                if (depot.WorkshopBatch && result.Result != EResult.OK)
+                                {
+                                    if (result.Result == EResult.RateLimitExceeded) depot.RateLimited = true;
+                                    cts.Cancel();
+                                    cts.Token.ThrowIfCancellationRequested();
+                                }
                                 cdnToken = result.Token;
                             }
 
@@ -854,10 +904,16 @@ namespace DepotDownloader
                         }
                         catch (SteamKitWebRequestException e)
                         {
+                            if (depot.WorkshopBatch && e.StatusCode == HttpStatusCode.TooManyRequests)
+                            {
+                                depot.RateLimited = true;
+                                cts.Cancel();
+                                throw new BatchError("rate_limited", true);
+                            }
                             // If the CDN returned 403, attempt to get a cdn auth if we didn't yet
                             if (e.StatusCode == HttpStatusCode.Forbidden && !steam3.CDNAuthTokens.ContainsKey((depot.DepotId, connection.Host)))
                             {
-                                await steam3.RequestCDNAuthToken(depot.AppId, depot.DepotId, connection);
+                                await steam3.RequestCDNAuthToken(depot.AppId, depot.DepotId, connection).WaitAsync(cts.Token);
 
                                 cdnPool.ReturnConnection(connection);
 
@@ -904,6 +960,7 @@ namespace DepotDownloader
                 }
             }
 
+            if (depot.WorkshopBatch) WorkshopPaths.CheckManifest(newManifest, depot.DepotId, depot.ManifestId);
             Console.WriteLine("Manifest {0} ({1})", depot.ManifestId, newManifest.CreationTime);
 
             if (Config.DownloadManifestOnly)
@@ -954,7 +1011,7 @@ namespace DepotDownloader
         }
 
         private static async Task DownloadSteam3AsyncDepotFiles(CancellationTokenSource cts,
-            GlobalDownloadCounter downloadCounter, DepotFilesData depotFilesData, HashSet<string> allFileNamesAllDepots)
+            GlobalDownloadCounter downloadCounter, DepotFilesData depotFilesData, HashSet<string> allFileNamesAllDepots, DepotConfigStore store)
         {
             var depot = depotFilesData.depotDownloadInfo;
             var depotCounter = depotFilesData.depotCounter;
@@ -976,13 +1033,26 @@ namespace DepotDownloader
                 DownloadSteam3AsyncDepotFile(cts, downloadCounter, depotFilesData, file, networkChunkQueue);
             });
 
-            await Parallel.ForEachAsync(networkChunkQueue, parallelOptions, async (q, cancellationToken) =>
+            try
             {
-                await DownloadSteam3AsyncDepotFileChunk(
-                    cts, downloadCounter, depotFilesData,
-                    q.fileData, q.fileStreamData, q.chunk
-                );
-            });
+                await Parallel.ForEachAsync(networkChunkQueue, parallelOptions, async (q, cancellationToken) =>
+                {
+                    await DownloadSteam3AsyncDepotFileChunk(
+                        cts, downloadCounter, depotFilesData,
+                        q.fileData, q.fileStreamData, q.chunk
+                    );
+                });
+            }
+            catch
+            {
+                // On cancellation the final chunk may never run; release any partial file before discarding its stage.
+                foreach (var pending in networkChunkQueue.Select(x => x.fileStreamData).Distinct().Where(x => x.chunksToDownload > 0))
+                {
+                    pending.fileStream?.Dispose();
+                    pending.fileLock.Dispose();
+                }
+                throw;
+            }
 
             // Check for deleted files if updating the depot.
             if (depotFilesData.previousManifest != null)
@@ -1013,8 +1083,9 @@ namespace DepotDownloader
                 }
             }
 
-            DepotConfigStore.Instance.InstalledManifestIDs[depot.DepotId] = depot.ManifestId;
-            DepotConfigStore.Save();
+            if (depot.WorkshopBatch) await WorkshopPaths.VerifyPayload(depotFilesData.manifest, depot.InstallDir, cts.Token);
+            store.InstalledManifestIDs[depot.DepotId] = depot.ManifestId;
+            store.Save();
 
             Console.WriteLine("Depot {0} - Downloaded {1} bytes ({2} bytes uncompressed)", depot.DepotId, depotCounter.depotBytesCompressed, depotCounter.depotBytesUncompressed);
         }
@@ -1256,7 +1327,13 @@ namespace DepotDownloader
                         string cdnToken = null;
                         if (steam3.CDNAuthTokens.TryGetValue((depot.DepotId, connection.Host), out var authTokenCallbackPromise))
                         {
-                            var result = await authTokenCallbackPromise.Task;
+                            var result = await authTokenCallbackPromise.Task.WaitAsync(cts.Token);
+                            if (depot.WorkshopBatch && result.Result != EResult.OK)
+                            {
+                                if (result.Result == EResult.RateLimitExceeded) depot.RateLimited = true;
+                                cts.Cancel();
+                                cts.Token.ThrowIfCancellationRequested();
+                            }
                             cdnToken = result.Token;
                         }
 
@@ -1281,12 +1358,18 @@ namespace DepotDownloader
                     }
                     catch (SteamKitWebRequestException e)
                     {
+                        if (depot.WorkshopBatch && e.StatusCode == HttpStatusCode.TooManyRequests)
+                        {
+                            depot.RateLimited = true;
+                            cts.Cancel();
+                            throw new BatchError("rate_limited", true);
+                        }
                         // If the CDN returned 403, attempt to get a cdn auth if we didn't yet,
                         // if auth task already exists, make sure it didn't complete yet, so that it gets awaited above
                         if (e.StatusCode == HttpStatusCode.Forbidden &&
                             (!steam3.CDNAuthTokens.TryGetValue((depot.DepotId, connection.Host), out var authTokenCallbackPromise) || !authTokenCallbackPromise.Task.IsCompleted))
                         {
-                            await steam3.RequestCDNAuthToken(depot.AppId, depot.DepotId, connection);
+                            await steam3.RequestCDNAuthToken(depot.AppId, depot.DepotId, connection).WaitAsync(cts.Token);
 
                             cdnPool.ReturnConnection(connection);
 

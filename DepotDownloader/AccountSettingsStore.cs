@@ -1,6 +1,8 @@
 // This file is subject to the terms and conditions defined
 // in file 'LICENSE', which is part of this source code package.
 
+// Modified by Workshop Batch Contributors on 2026-12-30 for isolated Workshop batch downloads.
+
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -42,7 +44,10 @@ namespace DepotDownloader
         }
 
         public static AccountSettingsStore Instance;
-        static readonly IsolatedStorageFile IsolatedStorage = IsolatedStorageFile.GetUserStoreForAssembly();
+        static IsolatedStorageFile storage;
+        static IsolatedStorageFile IsolatedStorage => storage ??= IsolatedStorageFile.GetUserStoreForAssembly();
+
+        internal static void StartEphemeral() => Instance = new AccountSettingsStore();
 
         public static void LoadFromFile(string filename)
         {
@@ -75,6 +80,7 @@ namespace DepotDownloader
         {
             if (!Loaded)
                 throw new Exception("Saved config before loading");
+            if (Instance.FileName == null) return; // Non-persistent session.
 
             try
             {
